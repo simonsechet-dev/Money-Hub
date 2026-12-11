@@ -1412,7 +1412,7 @@ async function pinKey(k) {
   }
   render();
 }
-document.addEventListener('keydown', e => { if (!isLocked()) return; if (/^[0-9]$/.test(e.key)) pinKey(e.key); else if (e.key === 'Backspace') pinKey('del'); });
+document.addEventListener('keydown', e => { if (!isLocked() || (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName))) return; if (/^[0-9]$/.test(e.key)) pinKey(e.key); else if (e.key === 'Backspace') pinKey('del'); });
 ['mousemove', 'keydown', 'click', 'touchstart', 'scroll'].forEach(ev => window.addEventListener(ev, () => { lastActive = Date.now(); }, { passive: true }));
 setInterval(() => { if (SEC().enabled && UNLOCKED && SEC().autoLockMin > 0 && Date.now() - lastActive > SEC().autoLockMin * 60000) lockNow(); }, 15000);
 let hiddenAt = 0;
@@ -1909,14 +1909,25 @@ const needsSetup = () => !SEC().pinHash;
 const _lockScreen2 = lockScreen;
 lockScreen = function () {
   if (!needsSetup()) { SEC().enabled = true; return _lockScreen2(); }
-  return `<div class="lock"><div class="lockbox" style="width:340px"><img src="brand/icon-180.png" alt="" class="lockicon"><h2 style="font-size:20px;margin:14px 0 4px">Secure your app</h2>
-    <div class="mu sm">Choose a 6-digit PIN. You'll unlock with ${BIO()} — the PIN is the backup.</div>
-    <div class="form" style="margin-top:16px;grid-template-columns:1fr;text-align:left"><label>New PIN<input type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" id="sp1" autocomplete="off"></label><label>Repeat PIN<input type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" id="sp2" autocomplete="off"></label></div>
-    <button class="pri" style="margin-top:16px;width:100%" data-a="setupSave">Save PIN</button><div class="sm mu" style="margin-top:12px">Nothing is shown until this is done.</div></div></div>`;
+  const conf = setupFirst !== null;
+  return `<div class="lock"><div class="lockbox"><img src="brand/icon-180.png" alt="" class="lockicon"><h2 style="font-size:20px;margin:14px 0 4px">${conf ? 'Confirm your PIN' : 'Secure your app'}</h2>
+    <div class="mu sm" id="lockMsg">${conf ? 'Type the same 6 digits again' : `Choose a 6-digit PIN. You'll unlock with ${BIO()} — the PIN is the backup.`}</div>
+    <div class="dots">${[0, 1, 2, 3, 4, 5].map(i => `<i class="${i < pinBuf.length ? 'on' : ''}"></i>`).join('')}</div>
+    <div class="pad">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => `<button data-a="pinKey" data-x="${n}">${n}</button>`).join('')}<button data-a="pinKey" data-x="del" class="ghostk">⌫</button><button data-a="pinKey" data-x="0">0</button>${conf ? '<button data-a="setupRestart" class="ghostk" title="Start again">↺</button>' : '<span></span>'}</div>
+    <div class="sm mu" style="margin-top:14px">Nothing is shown until this is done.</div></div></div>`;
 };
-A.setupSave = async () => {
-  const a = document.getElementById('sp1').value, b = document.getElementById('sp2').value;
-  if (!/^[0-9]{6}$/.test(a)) return toast('Use exactly 6 digits'); if (a !== b) return toast('The two PINs differ');
+let setupFirst = null;
+const _pinKey = pinKey;
+pinKey = async function (k) {
+  if (!needsSetup()) return _pinKey(k);
+  if (k === 'del') pinBuf = pinBuf.slice(0, -1); else if (pinBuf.length < 6) pinBuf += k;
+  if (pinBuf.length < 6) return render();
+  if (setupFirst === null) { setupFirst = pinBuf; pinBuf = ''; return render(); }
+  if (pinBuf !== setupFirst) { setupFirst = null; pinBuf = ''; render(); setLockMsg('The two PINs were different — choose again'); const b = document.querySelector('.lockbox'); if (b) { b.classList.add('shake'); setTimeout(() => b.classList.remove('shake'), 400); } return; }
+  const a = pinBuf; pinBuf = ''; setupFirst = null; return A.setupSave(a);
+};
+A.setupRestart = () => { setupFirst = null; pinBuf = ''; render(); };
+A.setupSave = async (a) => {
   const s = SEC(); s.salt = uid() + uid(); s.pinHash = await hashPin(a, s.salt); s.pinLen = 6; s.enabled = true; s.autoLockMin = s.autoLockMin || 2;
   UNLOCKED = true; commit('PIN set'); render();
   modal(`<div style="text-align:center"><div style="font-size:40px">🔐</div><h2 style="margin:8px 0">Turn on ${BIO()}?</h2><p class="mu sm">One tap to unlock instead of typing your PIN. Your face or fingerprint never leaves this device.</p></div><div class="row" style="justify-content:center;margin-top:14px"><button class="pri" data-a="bioNow">Turn on ${BIO()}</button><button data-a="closeModal">Not now</button></div>`);
