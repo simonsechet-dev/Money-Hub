@@ -36,7 +36,7 @@ function diffM(a, b) { const [y1, m1] = a.split('-').map(Number), [y2, m2] = b.s
 const g = (annualPct) => Math.pow(1 + annualPct / 100, 1 / 12);
 const uid = () => Math.random().toString(36).slice(2, 9);
 
-function accounts(S) { return BASE_ACCOUNTS.concat((S.custom || []).map(c => ({ k: 'c_' + c.id, label: c.name, cat: c.cat, inst: c.inst || 'Manual', custom: true }))); }
+function accounts(S) { const L = (S && S.labels) || {}; return BASE_ACCOUNTS.map(a => L[a.k] ? Object.assign({}, a, { label: L[a.k] }) : a).concat((S.custom || []).map(c => ({ k: 'c_' + c.id, label: c.name, cat: c.cat, inst: c.inst || 'Manual', custom: true }))); }
 function etfValue(S) { return (S.etf.holdings || []).reduce((a, h) => a + (+h.value || 0), 0); }
 function debtTotal(S) { return (S.liabilities || []).reduce((a, l) => a + (+l.balance || 0), 0); }
 function balancesNow(S) {
@@ -639,7 +639,7 @@ function assetRow(a) {
   else if (a.custom) { const i = S.custom.findIndex(c => 'c_' + c.id === a.k); input = num(`custom.${i}.value`, v, 'amt'); }
   else input = num('balances.' + a.k, S.balances[a.k], 'amt');
   const extra = a.k === 'etf' ? '<a class="link sm" href="#invest">Manage ETFs →</a>' : a.k === 'house' ? '<a class="link sm" href="#portfolio-property">Details →</a>' : a.k === 'ob' ? '<a class="link sm" href="#portfolio-private">Details →</a>' : a.k === 'super' ? '<a class="link sm" href="#invest-super">Details →</a>' : '';
-  return `<div class="arow"><div class="an"><div class="b">${esc(a.label)}</div><div class="sm mu">${esc(a.inst)}${tg ? ` · goal ${fmt(tg)} (${pct(v / tg)})` : ''} ${extra}</div></div><div class="ar">${input}<span class="mu sm" style="width:46px;text-align:right">${pct(s.gross ? v / s.gross : 0, 1)}</span>${a.custom ? `<button class="ghost" data-a="delAsset" data-x="${a.k.slice(2)}">✕</button>` : '<span style="width:26px"></span>'}</div></div>`;
+  return `<div class="arow"><div class="an"><div class="b">${esc(a.label)}${a.custom ? '' : ` <button class="ghost sm" title="Rename" data-a="renameAcc" data-x="${a.k}">✎</button>`}</div><div class="sm mu">${esc(a.inst)}${tg ? ` · goal ${fmt(tg)} (${pct(v / tg)})` : ''} ${extra}</div></div><div class="ar">${input}<span class="mu sm" style="width:46px;text-align:right">${pct(s.gross ? v / s.gross : 0, 1)}</span>${a.custom ? `<button class="ghost" data-a="delAsset" data-x="${a.k.slice(2)}">✕</button>` : '<span style="width:26px"></span>'}</div></div>`;
 }
 function movesBlock() {
   const opts = accounts(S).map(a => [a.k, a.label]);
@@ -855,7 +855,7 @@ V.tools_projections = () => {
     ${card('Scenarios compared', '<div class="chart"><canvas id="cScn"></canvas></div>')}
     ${card('Nominal vs inflation-adjusted (' + scLabel(sc) + ')', '<div class="chart"><canvas id="cReal"></canvas></div>')}
   </div>
-  <div style="margin-top:14px">${card('Breakdown by account — ' + scLabel(sc) + ' scenario', `<div class="tw"><table><tr><th>Horizon</th><th class="n">ETF</th><th class="n">Super</th><th class="n">OB</th><th class="n">Villa</th><th class="n">Wise</th><th class="n">AMP</th><th class="n">Westpac</th><th class="n">N26</th><th class="n">Gold</th><th class="n">Receivables</th><th class="n">Total</th><th class="n">Accessible</th></tr>
+  <div style="margin-top:14px">${card('Breakdown by account — ' + scLabel(sc) + ' scenario', `<div class="tw"><table><tr><th>Horizon</th><th class="n">ETF</th><th class="n">Super</th><th class="n">OB</th><th class="n">Villa</th><th class="n">${esc(accLabel('wise'))}</th><th class="n">${esc(accLabel('amp'))}</th><th class="n">${esc(accLabel('westpac'))}</th><th class="n">${esc(accLabel('n26'))}</th><th class="n">Gold</th><th class="n">Receivables</th><th class="n">Total</th><th class="n">Accessible</th></tr>
     ${[[0, 'Today']].concat(CHECK).map(([i, l]) => { const r = rows[i]; return `<tr><td>${l}</td>${['etf', 'super', 'ob', 'house', 'wise', 'amp', 'westpac', 'n26', 'gold'].map(k => `<td class="n">${fmt(r[k])}</td>`).join('')}<td class="n">${fmt(r.receivable)}</td><td class="n b">${fmt(r.total)}</td><td class="n">${fmt(r.accessible)}</td></tr>`; }).join('')}</table></div>
     <div class="note">Accessible = cash + ETFs + gold (excludes locked super, illiquid OB, the villa and receivables). Westpac receives any unallocated cash flow; a shortfall is covered by Wise, then AMP, then N26.</div>`)}</div>
   <div style="margin-top:14px">${card('ETF / Super / OB / Wise compared — ' + scLabel(sc), '<div class="chart"><canvas id="cCmp2"></canvas></div>')}</div>`;
@@ -1552,6 +1552,8 @@ const A = {
   addAssetOk: () => { const n = document.getElementById('naName').value.trim(); if (!n) return toast('Give it a name'); const id = uid(), g = document.getElementById('naG').value; S.custom.push({ id, name: n, cat: document.getElementById('naCat').value, inst: document.getElementById('naInst').value, value: +document.getElementById('naVal').value || 0, cost: +document.getElementById('naCost').value || 0, growthPct: g === '' ? null : +g }); S.targets['c_' + id] = { target: null, date: '' }; closeModal(); commit(`Asset added: ${n}`); render(true); },
   delAsset: id => { const i = S.custom.findIndex(c => c.id === id); if (i < 0) return; modal(`<h2>Delete ${esc(S.custom[i].name)}?</h2><p class="mu">Its value (${fmt(S.custom[i].value)}) will be removed from your net worth.</p><div class="row"><button class="pri danger" data-a="delAssetOk" data-x="${id}">Delete</button><button data-a="closeModal">Cancel</button></div>`); },
   delAssetOk: id => { const i = S.custom.findIndex(c => c.id === id); const n = S.custom[i].name; S.custom.splice(i, 1); delete S.targets['c_' + id]; closeModal(); commit(`Asset deleted: ${n}`); render(true); },
+  renameAcc: k => modal(`<h2>Rename account</h2><div class="form" style="margin-top:10px"><label>Name<input type="text" id="accName" value="${esc(accLabel(k))}"></label></div><div class="row" style="margin-top:14px"><button class="pri" data-a="renameOk" data-x="${k}">Save</button><button data-a="closeModal">Cancel</button></div>`),
+  renameOk: k => { const v = document.getElementById('accName').value.trim(); if (!v) return toast('Give it a name'); S.labels = S.labels || {}; S.labels[k] = v; closeModal(); commit(`Account renamed: ${v}`); render(true); },
   addDebt: () => { S.liabilities.push({ id: uid(), name: 'New loan', kind: 'loan', balance: 0, ratePct: 0, payment: 0 }); commit('Liability added'); location.hash = '#portfolio-debts'; render(true); },
   delDebt: i => { const l = S.liabilities.splice(+i, 1)[0]; commit(`Liability deleted: ${l.name}`); render(true); },
   addMove: () => { S.moves.push({ id: uid(), label: 'New movement', from: 'wise', to: 'etf', amount: 0, date: addM(NOW, 1), all: false, done: false }); commit('Movement added'); render(true); },
