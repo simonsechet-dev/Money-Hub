@@ -1365,7 +1365,7 @@ V.budget_tx = () => {
 // ===================== PRIVACY LOCK (PIN + Touch ID on the Mac app) =====================
 let UNLOCKED = false, lastActive = Date.now(), DESK = null, pinBuf = '';
 const SEC = () => S.security || (S.security = { enabled: false, pinHash: null, salt: null, autoLockMin: 5, touchId: false });
-const isLocked = () => SEC().enabled && !!SEC().pinHash && !UNLOCKED;
+function isLocked() { return SEC().enabled && !!SEC().pinHash && !UNLOCKED; }
 async function hashPin(pin, salt) { const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(salt + ':' + pin)); return Array.from(new Uint8Array(b)).map(x => x.toString(16).padStart(2, '0')).join(''); }
 function lockNow() { if (!SEC().enabled || !SEC().pinHash) return; UNLOCKED = false; pinBuf = ''; closeModal(); render(); setTimeout(autoTouchId, 300); }
 function unlock() { UNLOCKED = true; lastActive = Date.now(); pinBuf = ''; render(); }
@@ -1755,7 +1755,9 @@ async function ghPull(silent) {
     ghSha = j.sha; let remote;
     try { remote = JSON.parse(await decryptState(b64dec(j.content))); }
     catch (e) { if (e.message === 'locked-key') { passPrompt(JSON.parse(b64dec(j.content)).kdf.salt); setStatus('warn', 'Enter your passphrase to sync'); return; } toast('Could not decrypt your data — wrong passphrase?'); setStatus('bad', 'Wrong passphrase'); passPrompt(JSON.parse(b64dec(j.content)).kdf.salt, true); return; }
-    if ((remote.updatedAt || 0) > (S.updatedAt || 0)) { S = migrate(remote); saveLocal(); simCache.clear(); render(true); }
+    const first = !localStorage.getItem(LS_KEY + '_synced');
+    // a device joining for the first time always takes the synced data (never overwrites it); the lock settings stay per device
+    if (first || (remote.updatedAt || 0) > (S.updatedAt || 0)) { const sec = S.security; S = migrate(remote); if (sec && sec.pinHash) S.security = sec; localStorage.setItem(LS_KEY + '_synced', '1'); saveLocal(); simCache.clear(); render(true); if (first) toast('Your data is here ✓'); }
     else if ((remote.updatedAt || 0) < (S.updatedAt || 0)) await ghPush();
     setStatus('ok', 'Synced · ' + new Date().toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit' }));
   } catch (e) { if (!silent) toast('Sync failed: ' + e.message.slice(0, 80)); setStatus('warn', e.status === 401 ? 'Sync: token refused' : 'Offline — saved on this device'); }
@@ -1766,7 +1768,7 @@ async function ghPush() {
     setStatus('warn', 'Syncing…');
     if (!(await loadKey())) { setStatus('warn', 'Set your passphrase to sync'); return; }
     const body = { message: 'update', content: b64enc(await encryptState(serialize())) }; if (ghSha) body.sha = ghSha;
-    const j = await ghReq('PUT', body); ghSha = j.content.sha;
+    const j = await ghReq('PUT', body); ghSha = j.content.sha; localStorage.setItem(LS_KEY + '_synced', '1');
     setStatus('ok', 'Synced · ' + new Date().toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit' }));
   } catch (e) {
     if (e.status === 409 || e.status === 422) { ghBusy = false; ghSha = null; return ghPull(true); } // someone else wrote first: compare dates
@@ -1865,7 +1867,95 @@ function welcome() {
     <div class="row" style="margin-top:14px;justify-content:center"><button class="pri" data-a="goSettings">Go to Settings</button><button data-a="closeModal">Later</button></div>`);
 }
 
+
+// ===================== HARDENED SECURITY (standalone app) =====================
+// 1) Lock is mandatory: nothing is shown until a PIN exists and is entered (Face ID / Touch ID as the fast way in).
+// 2) Data on this device is stored encrypted (AES-256-GCM) with a random device key that never leaves the device.
+// 3) Re-locks whenever the app goes to the background for 30 s, and after inactivity.
+const SEC_MIRROR = LS_KEY + '_sec', ENC_KEY = LS_KEY + '_enc';
+let DK = null, READY = false;
+async function deviceKey() {
+  if (DK) return DK;
+  const db = await idb();
+  const get = () => new Promise((ok, no) => { const r = db.transaction('k').objectStore('k').get('device'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  DK = await get();
+  if (!DK) { DK = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']); await new Promise((ok, no) => { const r = db.transaction('k', 'readwrite').objectStore('k').put(DK, 'device'); r.onsuccess = ok; r.onerror = () => no(r.error); }); }
+  return DK;
+}
+async function encLocal(txt) { const k = await deviceKey(), iv = crypto.getRandomValues(new Uint8Array(12)); const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, new TextEncoder().encode(txt)); return JSON.stringify({ iv: toB64(iv), d: toB64(ct) }); }
+async function decLocal(blob) { const f = JSON.parse(blob), k = await deviceKey(); return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(f.iv) }, k, fromB64(f.d))); }
+let saveChain = Promise.resolve();
+saveLocal = function () {
+  try { localStorage.setItem(SEC_MIRROR, JSON.stringify(S.security || {})); } catch (e) { }
+  if (!READY) return true; // never overwrite the encrypted copy before it has been read
+  const txt = serialize();
+  saveChain = saveChain.then(() => encLocal(txt)).then(b => { localStorage.setItem(ENC_KEY, b); localStorage.removeItem(LS_KEY); }).catch(e => console.error(e));
+  return true;
+};
+async function loadEncrypted() {
+  try {
+    const mirror = localStorage.getItem(SEC_MIRROR); if (mirror) S.security = Object.assign({}, S.security, JSON.parse(mirror));
+    const blob = localStorage.getItem(ENC_KEY);
+    let plain = null; try { plain = JSON.parse(localStorage.getItem(LS_KEY) || 'null'); } catch (e) { }
+    if (blob) { const sec = S.security, enc = JSON.parse(await decLocal(blob)); const pick = plain && (plain.updatedAt || 0) > (enc.updatedAt || 0) ? plain : enc; S = migrate(pick); if (sec && sec.pinHash && !(S.security && S.security.pinHash)) S.security = sec; }
+    // else: an older unencrypted copy (already loaded) is encrypted just below, then the plain copy is removed
+  } catch (e) { console.error('local decrypt failed', e); }
+  READY = true; saveLocal(); simCache.clear(); render(true);
+}
+// the lock is always on once a PIN exists
+isLocked = function () { return !!(SEC().pinHash) ? !UNLOCKED : !UNLOCKED; };
+const needsSetup = () => !SEC().pinHash;
+const _lockScreen2 = lockScreen;
+lockScreen = function () {
+  if (!needsSetup()) { SEC().enabled = true; return _lockScreen2(); }
+  return `<div class="lock"><div class="lockbox" style="width:340px"><img src="brand/icon-180.png" alt="" class="lockicon"><h2 style="font-size:20px;margin:14px 0 4px">Secure your app</h2>
+    <div class="mu sm">Choose a 6-digit PIN. You'll unlock with ${BIO()} — the PIN is the backup.</div>
+    <div class="form" style="margin-top:16px;grid-template-columns:1fr;text-align:left"><label>New PIN<input type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" id="sp1" autocomplete="off"></label><label>Repeat PIN<input type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" id="sp2" autocomplete="off"></label></div>
+    <button class="pri" style="margin-top:16px;width:100%" data-a="setupSave">Save PIN</button><div class="sm mu" style="margin-top:12px">Nothing is shown until this is done.</div></div></div>`;
+};
+A.setupSave = async () => {
+  const a = document.getElementById('sp1').value, b = document.getElementById('sp2').value;
+  if (!/^[0-9]{6}$/.test(a)) return toast('Use exactly 6 digits'); if (a !== b) return toast('The two PINs differ');
+  const s = SEC(); s.salt = uid() + uid(); s.pinHash = await hashPin(a, s.salt); s.pinLen = 6; s.enabled = true; s.autoLockMin = s.autoLockMin || 2;
+  UNLOCKED = true; commit('PIN set'); render();
+  modal(`<div style="text-align:center"><div style="font-size:40px">🔐</div><h2 style="margin:8px 0">Turn on ${BIO()}?</h2><p class="mu sm">One tap to unlock instead of typing your PIN. Your face or fingerprint never leaves this device.</p></div><div class="row" style="justify-content:center;margin-top:14px"><button class="pri" data-a="bioNow">Turn on ${BIO()}</button><button data-a="closeModal">Not now</button></div>`);
+};
+A.bioNow = async () => { closeModal(); await A.testTouch(); };
+// biometric unlock straight from the lock screen (one tap; Safari needs the tap)
+A.touchUnlock = async () => { const r = await touchId(); if (r === 'ok') unlock(); else setLockMsg(r === 'fail' ? 'Not recognised — try again or use your PIN' : BIO() + ' unavailable — use your PIN'); };
+// forgot PIN: prove it's you with the sync passphrase, otherwise erase this device's copy
+A.forgotPin = () => modal(`<h2>Forgot your PIN?</h2><p class="mu sm">${CK || ghCfg() ? 'Enter your encryption passphrase to choose a new PIN.' : 'Without sync there is no other proof it\'s you: you can erase the data on this device and start again (import a backup afterwards).'}</p>
+  ${CK || ghCfg() ? '<div class="form" style="margin-top:10px"><label>Passphrase<input type="password" id="fpPass" autocomplete="off"></label></div><div class="row" style="margin-top:14px"><button class="pri" data-a="forgotOk">Verify</button><button data-a="closeModal">Cancel</button></div>' : '<div class="row" style="margin-top:14px"><button class="pri danger" data-a="eraseDevice">Erase this device</button><button data-a="closeModal">Cancel</button></div>'}`);
+A.forgotOk = async () => {
+  try {
+    const j = await ghReq('GET'); if (!j) throw new Error('nothing'); const f = JSON.parse(b64dec(j.content));
+    const k = await deriveKey(document.getElementById('fpPass').value, fromB64(f.kdf.salt));
+    await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(f.iv) }, k, fromB64(f.data));
+    SEC().pinHash = null; UNLOCKED = false; closeModal(); saveLocal(); render(); toast('Verified — choose a new PIN');
+  } catch (e) { toast('That passphrase is not correct'); }
+};
+A.eraseDevice = async () => { localStorage.clear(); try { indexedDB.deleteDatabase(DB_NAME()); } catch (e) { } location.reload(); };
+const DB_NAME = () => (LS_KEY.startsWith('wfshare') ? 'wfshare' : 'wfapp');
+// settings card without an "off" switch
+securityCard = function () {
+  const s = SEC();
+  return card('Security', `<div class="list">
+    <div class="li"><span class="ic">🔒</span><div><div class="b">App lock — always on</div><div class="sm mu">PIN + ${BIO()}. Locks after ${s.autoLockMin || 2} min idle and whenever the app goes to the background.</div></div></div>
+    <div class="li"><span class="ic">🧬</span><div><div class="b">${BIO()} on this device</div><div class="sm mu">${pkId() ? 'Set up ✓' : 'Not set up yet'}</div></div><span class="sp"></span><button data-a="testTouch">${pkId() ? 'Test' : 'Set up'}</button></div>
+    <div class="li"><span class="ic">🗝️</span><div><div class="b">Encrypted on this device</div><div class="sm mu">Stored with AES-256 and a key that never leaves this device.</div></div></div>
+    <div class="li"><span class="ic">☁️</span><div><div class="b">Encrypted sync</div><div class="sm mu">${ghCfg() ? 'Your private repository only ever receives encrypted data.' : 'Off — data stays on this device.'}</div></div></div></div>
+    <div class="form" style="margin-top:12px"><label>Auto-lock after (minutes idle)${num('security.autoLockMin', s.autoLockMin || 2)}</label></div>
+    <div class="row" style="margin-top:10px"><button data-a="setupPin">Change PIN</button><button data-a="lockBtn">Lock now</button></div>`);
+};
+A.savePin = async () => { const a = document.getElementById('pin1').value, b = document.getElementById('pin2').value; if (!/^[0-9]{6}$/.test(a)) return toast('Use exactly 6 digits'); if (a !== b) return toast('The two PINs differ'); const s = SEC(); s.salt = uid() + uid(); s.pinHash = await hashPin(a, s.salt); s.pinLen = 6; closeModal(); commit('PIN changed'); render(true); toast('PIN changed'); };
+// lock when the app goes to the background for 30 s
+let bgAt = 0;
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') bgAt = Date.now(); else if (bgAt && Date.now() - bgAt > 30000 && UNLOCKED && SEC().pinHash) lockNow(); });
+window.addEventListener('pageshow', e => { if (e.persisted && SEC().pinHash) lockNow(); });
+lockNow = function () { if (!SEC().pinHash) return; UNLOCKED = false; pinBuf = ''; closeModal(); render(); };
+
 // ---------- init ----------
+S.security = Object.assign({}, S.security, JSON.parse(localStorage.getItem(SEC_MIRROR) || '{}'));
 render();
-setStatus(S.updatedAt ? 'warn' : '', ghCfg() ? 'Connecting…' : S.updatedAt ? 'Saved on this device' : 'Not set up yet');
-ghPull(true).then(welcome);
+setStatus('', ghCfg() ? 'Connecting…' : 'On this device');
+loadEncrypted().then(() => ghPull(true)).then(() => { if (!isLocked()) welcome(); });
